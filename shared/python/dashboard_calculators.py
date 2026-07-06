@@ -8,8 +8,10 @@ Userbase trainings write all original columns plus appended fields.
 from __future__ import annotations
 
 import re
+import tempfile
 from datetime import date, datetime
 from typing import Any, Callable, Optional
+from unittest.mock import MagicMock, patch
 
 import pandas as pd
 
@@ -1024,16 +1026,55 @@ def _enrich_phishing_standalone(
     return out_df, metrics
 
 
+def _run_phishing_standalone_script(base_path, tool_path) -> tuple[pd.DataFrame, dict]:
+    """Execute TrainingPhisheduser_Automation (2).py as-is, bypassing its GUI/IO."""
+    script_path = Path(__file__).parent / "TrainingPhisheduser_Automation (2).py"
+    source = script_path.read_text(encoding="utf-8")
+
+    base_str = str(Path(base_path).resolve())
+    tool_str = str(Path(tool_path).resolve())
+    file_calls = iter([base_str, tool_str])
+
+    mock_tk_instance = MagicMock()
+    mock_tk_cls = MagicMock(return_value=mock_tk_instance)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            patch("tkinter.Tk", mock_tk_cls),
+            patch("tkinter.filedialog.askopenfilename", side_effect=lambda **kw: next(file_calls)),
+            patch("tkinter.filedialog.askdirectory", return_value=tmpdir),
+            patch("builtins.input", return_value="N"),
+        ):
+            ns: dict = {}
+            exec(compile(source, str(script_path), "exec"), ns)
+
+        user_df: pd.DataFrame = ns["user_df"]
+
+    out_status = user_df["Transcript Status"].tolist()
+    completed = sum(1 for s in out_status if str(s).strip().lower() == "completed")
+    terminated_count = sum(1 for s in out_status if str(s).strip().lower() == "terminated")
+    not_found = sum(1 for s in out_status if s == NOT_FOUND_TEXT)
+    not_completed = len(out_status) - completed - terminated_count - not_found
+
+    metrics = {
+        "total": len(user_df),
+        "completed": completed,
+        "pending": not_completed + not_found,
+        "not_completed": not_completed,
+        "not_found": not_found,
+        "terminated": terminated_count,
+        "matched": len(out_status) - not_found,
+        "userbase_rows": len(user_df),
+    }
+    return user_df, metrics
+
+
 def calculate_phishing_normal(base_path, tool_path, assign_date: str = "") -> tuple[pd.DataFrame, dict]:
-    base_df = _load_base_phishing_standalone(base_path)
-    tool_df = _load_tool_phishing_standalone(tool_path)
-    return _enrich_phishing_standalone(base_df, tool_df)
+    return _run_phishing_standalone_script(base_path, tool_path)
 
 
 def calculate_band4(base_path, tool_path, assign_date: str = "") -> tuple[pd.DataFrame, dict]:
-    base_df = _load_base_phishing_standalone(base_path)
-    tool_df = _load_tool_phishing_standalone(tool_path)
-    return _enrich_phishing_standalone(base_df, tool_df)
+    return _run_phishing_standalone_script(base_path, tool_path)
 
 
 def calculate_bsc(base_path, tool_path, assign_date: str = "") -> tuple[pd.DataFrame, dict]:
