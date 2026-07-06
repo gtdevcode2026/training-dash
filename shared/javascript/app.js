@@ -115,12 +115,18 @@ const BSC_APPEND_COLS = [
   'training completion status',
 ];
 
-/** Appended to Phishing Tracking userbase (normal + Band 4+). */
+/**
+ * Appended to Phishing Tracking userbase (normal + Band 4+).
+ * Names + order match the standalone TrainingPhisheduser_Automation output.
+ */
 const TRACKING_USERBASE_APPEND_COLS = [
+  'Transcript Status',
   'Training Start Date',
-  'Training completion date',
-  'training completion status',
+  'Transcript Completed Date',
 ];
+
+/** Not-found text, verbatim from the standalone TrainingPhisheduser_Automation script. */
+const PHISH_NOT_FOUND_TEXT = 'Learner does not have access to the content';
 
 const USERBASE_ENRICHED_SECTIONS = new Set(['bsc', 'phishingNormal', 'band4']);
 
@@ -352,9 +358,9 @@ function rowCompletionStatus(row, section) {
 }
 
 function userbaseTrackingOutcome(row) {
-  const s = norm(row['training completion status'] || '');
+  const s = norm(row['Transcript Status'] || row['training completion status'] || '');
   if (s === 'completed') return 'completed';
-  if (s === 'not found') return 'notFound';
+  if (s === 'not found' || s === norm(PHISH_NOT_FOUND_TEXT)) return 'notFound';
   if (s === 'terminated') return 'terminated';
   return 'notCompleted';
 }
@@ -453,7 +459,7 @@ function getEnrichedPreviewHeaders(section, headers) {
     ordered.push(findBaseCenterColumn(headers), findBaseOriginalStartDateColumn(headers));
     ordered.push('start date_extracted', 'Training completion date', 'training completion status');
   } else {
-    ordered.push('Training Start Date', 'Training completion date', 'training completion status');
+    ordered.push('Transcript Status', 'Training Start Date', 'Transcript Completed Date');
   }
   const seen = new Set();
   return ordered.filter(Boolean).filter(h => {
@@ -2024,15 +2030,42 @@ function gatherToolRowsMulti(map, values) {
   return out;
 }
 
+/**
+ * Build email + Employee-ID lookups over ALL tool rows, exactly like the
+ * standalone TrainingPhisheduser_Automation: sort by Training Start Date
+ * DESCENDING, then keep the FIRST row seen per key (= the latest transcript).
+ */
+function buildStandaloneToolLookups(toolRows, cols) {
+  const dateVal = (row) => {
+    const d = new Date((fmtDate(cellVal(row, cols.start)) || '').split('/').reverse().join('-'));
+    return isNaN(d) ? -Infinity : d.getTime();
+  };
+  const sorted = toolRows.slice().sort((a, b) => dateVal(b) - dateVal(a));
+  const emailLookup = new Map();
+  const idLookup = new Map();
+  for (const r of sorted) {
+    const e = norm(cellVal(r, cols.email));
+    const i = normId(cellVal(r, cols.id));
+    if (e && !emailLookup.has(e)) emailLookup.set(e, r);
+    if (i && !idLookup.has(i)) idLookup.set(i, r);
+  }
+  return { emailLookup, idLookup };
+}
+
 function processUserbaseTracking(baseData, toolData, assignDate, inScopeFn, cfg) {
   const sectionCfg = cfg || SECTIONS.phishingNormal;
   const matchCols = resolveUserbaseMatchCols(baseData, sectionCfg);
 
+  // Mirror the standalone: build lookups over the tool export, INCLUDING
+  // terminated rows (loadSheetData strips those into toolData.terminatedRows,
+  // but the standalone reads them and uses Employee Status to mark Terminated).
   let toolCols = null;
-  let toolMap = new Map();
+  let emailLookup = new Map();
+  let idLookup = new Map();
   if (toolData && toolData.rows) {
     toolCols = resolveToolColumns(toolData.headers);
-    toolMap = buildLookupMap(toolData.rows, toolCols.email, toolCols.id);
+    const allToolRows = toolData.rows.concat(toolData.terminatedRows || []);
+    ({ emailLookup, idLookup } = buildStandaloneToolLookups(allToolRows, toolCols));
   }
 
   const enrichedHeaders = appendColumnsAfterBase(baseData.headers, TRACKING_USERBASE_APPEND_COLS);
@@ -2065,36 +2098,46 @@ function processUserbaseTracking(baseData, toolData, assignDate, inScopeFn, cfg)
       continue;
     }
 
-    const matchValues = getUserbaseMatchValues(baseRow, matchCols);
-    const matchKey = userbaseDedupeKey(matchValues);
+    // Match priority, exactly as the standalone: Employee Email -> Global
+    // Employee ID -> Local Employee ID (first hit wins).
+    const email = norm(cellVal(baseRow, matchCols.emailCol));
+    const gid = normId(cellVal(baseRow, matchCols.globalIdCol));
+    const lid = normId(cellVal(baseRow, matchCols.localIdCol));
 
-    if (matchKey) {
-      let toolRow = null;
-      if (toolCols) {
-        toolRow = findToolMatchMulti(toolMap, matchValues);
-      }
-      let status;
-      let startDate = '';
-      let completedDate = '';
-      let zone = baseZoneCol ? cellVal(baseRow, baseZoneCol) : '';
-
-      if (toolRow && toolCols) {
-        const rawStatus = String(cellVal(toolRow, toolCols.status) || '').trim();
-        startDate = sectionCfg.yearDateFromAssignment
-          ? (fmtDate(assignDate) || '')
-          : (fmtDate(cellVal(toolRow, toolCols.start)) || assignDate || '');
-        if (!zone) zone = cellVal(toolRow, toolCols.zone);
-        completedDate = fmtDate(cellVal(toolRow, toolCols.complete));
-        status = deriveTranscriptStatus(rawStatus, completedDate);
-      } else {
-        status = 'Not Found';
-      }
-
-      enriched['Training Start Date'] = startDate;
-      enriched['Training completion date'] = completedDate;
-      enriched['training completion status'] = status;
-      enriched._zone = mapMacroZone(zone) || zone || 'Unknown';
+    let rec = null;
+    if (toolCols) {
+      if (email && emailLookup.has(email)) rec = emailLookup.get(email);
+      else if (gid && idLookup.has(gid)) rec = idLookup.get(gid);
+      else if (lid && idLookup.has(lid)) rec = idLookup.get(lid);
     }
+
+    let status;
+    let startDate;
+    let completedDate;
+    let zone = baseZoneCol ? cellVal(baseRow, baseZoneCol) : '';
+
+    if (!rec) {
+      // No tool match -> not-found text in all three columns (standalone).
+      status = PHISH_NOT_FOUND_TEXT;
+      startDate = PHISH_NOT_FOUND_TEXT;
+      completedDate = PHISH_NOT_FOUND_TEXT;
+    } else if (norm(cellVal(rec, toolCols.empStatus)) === 'terminated') {
+      // Terminated employee -> "Terminated" in all three columns (standalone).
+      status = 'Terminated';
+      startDate = 'Terminated';
+      completedDate = 'Terminated';
+    } else {
+      // Standalone keeps the RAW Transcript Status verbatim (no derivation).
+      status = String(cellVal(rec, toolCols.status) || '').trim();
+      startDate = fmtDate(cellVal(rec, toolCols.start));
+      completedDate = fmtDate(cellVal(rec, toolCols.complete));
+      if (!zone) zone = cellVal(rec, toolCols.zone);
+    }
+
+    enriched['Transcript Status'] = status;
+    enriched['Training Start Date'] = startDate;
+    enriched['Transcript Completed Date'] = completedDate;
+    enriched._zone = mapMacroZone(zone) || zone || 'Unknown';
 
     enrichedRows.push(enriched);
     statsRows.push(enriched);
@@ -2756,7 +2799,7 @@ function renderEnrichedUserbaseTable(section, tableId, rows, headers) {
     parts.push('<tr><td class="mono" style="color:var(--text3)">', String(i + 1), '</td>');
     for (const col of previewCols) {
       let val = row[col];
-      if (col === 'training completion status') {
+      if (col === 'training completion status' || col === 'Transcript Status') {
         parts.push('<td>', getStatusBadge(String(val || '')), '</td>');
       } else {
         parts.push('<td class="mono">', esc(val), '</td>');
