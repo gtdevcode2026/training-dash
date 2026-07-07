@@ -8,10 +8,8 @@ Userbase trainings write all original columns plus appended fields.
 from __future__ import annotations
 
 import re
-import tempfile
 from datetime import date, datetime
 from typing import Any, Callable, Optional
-from unittest.mock import MagicMock, patch
 
 import pandas as pd
 
@@ -919,40 +917,28 @@ def _load_base_unfiltered(base_path) -> pd.DataFrame:
 
 
 # ---------------------------------------------------------------------------
-# Standalone-exact port: TrainingPhisheduser_Automation (1).py
+# Standalone-exact port: TrainingPhisheduser_Automation — inlined directly
 # ---------------------------------------------------------------------------
 
-def _sn_email(v) -> str:
-    return str(v).strip().lower()
+def calculate_phishing_normal(base_path, tool_path, assign_date: str = "") -> tuple[pd.DataFrame, dict]:
+    """Standalone-exact phishing calculation, inlined directly (no helper hops).
 
-
-def _sn_id(v) -> str:
-    return str(v).strip().replace(".0", "").replace(" ", "")
-
-
-def _load_base_phishing_standalone(path) -> pd.DataFrame:
-    """pd.read_excel(dtype=str).fillna('') — exactly as the standalone script."""
-    df = pd.read_excel(Path(path).resolve(), dtype=str, engine="openpyxl")
-    df = df.fillna("")
-    df.columns = df.columns.str.strip()
-    return df
-
-
-def _load_tool_phishing_standalone(path) -> pd.DataFrame:
-    """Load tool export exactly as the standalone: header=21 (row 22), dtype=str, fillna('')."""
-    path = Path(path).resolve()
-    df = pd.read_excel(path, header=21, dtype=str, engine="openpyxl")
-    df = df.fillna("")
-    df.columns = df.columns.str.strip()
-    return df
-
-
-def _enrich_phishing_standalone(
-    base_df: pd.DataFrame,
-    tool_df: pd.DataFrame,
-) -> tuple[pd.DataFrame, dict]:
+    Loads the userbase and tool export exactly as the standalone script did,
+    matches each user by work email / global id / local id (latest tool row
+    wins), and appends Transcript Status / Training Start Date /
+    Transcript Completed Date. Returns (updated_userbase_df, metrics).
+    """
     _START = "Training Start Date"
 
+    # --- load userbase: dtype=str, fillna(''), stripped headers ---
+    base_df = pd.read_excel(Path(base_path).resolve(), dtype=str, engine="openpyxl").fillna("")
+    base_df.columns = base_df.columns.str.strip()
+
+    # --- load tool export: real header on row 22 (header=21), dtype=str, fillna('') ---
+    tool_df = pd.read_excel(Path(tool_path).resolve(), header=21, dtype=str, engine="openpyxl").fillna("")
+    tool_df.columns = tool_df.columns.str.strip()
+
+    # --- build latest-first lookups by work email and employee id ---
     src = tool_df.copy()
     src[_START] = pd.to_datetime(src[_START], errors="coerce")
     src = src.sort_values(_START, ascending=False)
@@ -960,23 +946,25 @@ def _enrich_phishing_standalone(
     email_lookup: dict = {}
     id_lookup: dict = {}
     for _, r in src.iterrows():
-        e = _sn_email(r["Work Email Address"])
-        i = _sn_id(r["Employee ID"])
+        e = str(r["Work Email Address"]).strip().lower()
+        i = str(r["Employee ID"]).strip().replace(".0", "").replace(" ", "")
         if e and e not in email_lookup:
             email_lookup[e] = r
         if i and i not in id_lookup:
             id_lookup[i] = r
 
+    # --- match each userbase row and append transcript columns ---
     out_status: list = []
     out_start: list = []
     out_comp: list = []
+    has_local = "Local Employee ID" in base_df.columns
 
     for _, u in base_df.iterrows():
-        rec = None
-        e = _sn_email(u.get("Employee Email", ""))
-        gid = _sn_id(u.get("Global Employee ID", ""))
-        lid = _sn_id(u.get("Local Employee ID", "")) if "Local Employee ID" in base_df.columns else ""
+        e = str(u.get("Employee Email", "")).strip().lower()
+        gid = str(u.get("Global Employee ID", "")).strip().replace(".0", "").replace(" ", "")
+        lid = str(u.get("Local Employee ID", "")).strip().replace(".0", "").replace(" ", "") if has_local else ""
 
+        rec = None
         if e in email_lookup:
             rec = email_lookup[e]
         elif gid in id_lookup:
@@ -985,13 +973,10 @@ def _enrich_phishing_standalone(
             rec = id_lookup[lid]
 
         if rec is None:
-            txt = NOT_FOUND_TEXT
-            out_status.append(txt)
-            out_start.append(txt)
-            out_comp.append(txt)
-            continue
-
-        if str(rec["Employee Status"]).strip().lower() == "terminated":
+            out_status.append(NOT_FOUND_TEXT)
+            out_start.append(NOT_FOUND_TEXT)
+            out_comp.append(NOT_FOUND_TEXT)
+        elif str(rec["Employee Status"]).strip().lower() == "terminated":
             out_status.append("Terminated")
             out_start.append("Terminated")
             out_comp.append("Terminated")
@@ -1002,16 +987,19 @@ def _enrich_phishing_standalone(
             out_start.append("" if pd.isna(sd) else sd.strftime("%Y-%m-%d"))
             out_comp.append("" if pd.isna(cd) else cd.strftime("%Y-%m-%d"))
 
-    out_df = base_df.copy()
+    # append the three result columns at the END of the userbase, in this order
+    # (drop first so a re-run on an already-processed file still puts them last)
+    appended = ["Transcript Status", "Training Start Date", "Transcript Completed Date"]
+    out_df = base_df.drop(columns=[c for c in appended if c in base_df.columns]).copy()
     out_df["Transcript Status"] = out_status
     out_df["Training Start Date"] = out_start
     out_df["Transcript Completed Date"] = out_comp
 
+    # --- metrics ---
     completed = sum(1 for s in out_status if str(s).strip().lower() == "completed")
-    terminated_count = sum(1 for s in out_status if str(s).strip().lower() == "terminated")
+    terminated = sum(1 for s in out_status if str(s).strip().lower() == "terminated")
     not_found = sum(1 for s in out_status if s == NOT_FOUND_TEXT)
-    not_completed = len(out_status) - completed - terminated_count - not_found
-    matched = len(out_status) - not_found
+    not_completed = len(out_status) - completed - terminated - not_found
 
     metrics = {
         "total": len(base_df),
@@ -1019,62 +1007,16 @@ def _enrich_phishing_standalone(
         "pending": not_completed + not_found,
         "not_completed": not_completed,
         "not_found": not_found,
-        "terminated": terminated_count,
-        "matched": matched,
+        "terminated": terminated,
+        "matched": len(out_status) - not_found,
         "userbase_rows": len(base_df),
     }
     return out_df, metrics
 
 
-def _run_phishing_standalone_script(base_path, tool_path) -> tuple[pd.DataFrame, dict]:
-    """Execute TrainingPhisheduser_Automation (2).py as-is, bypassing its GUI/IO."""
-    script_path = Path(__file__).parent / "TrainingPhisheduser_Automation (2).py"
-    source = script_path.read_text(encoding="utf-8")
-
-    base_str = str(Path(base_path).resolve())
-    tool_str = str(Path(tool_path).resolve())
-    file_calls = iter([base_str, tool_str])
-
-    mock_tk_instance = MagicMock()
-    mock_tk_cls = MagicMock(return_value=mock_tk_instance)
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        with (
-            patch("tkinter.Tk", mock_tk_cls),
-            patch("tkinter.filedialog.askopenfilename", side_effect=lambda **kw: next(file_calls)),
-            patch("tkinter.filedialog.askdirectory", return_value=tmpdir),
-            patch("builtins.input", return_value="N"),
-        ):
-            ns: dict = {}
-            exec(compile(source, str(script_path), "exec"), ns)
-
-        user_df: pd.DataFrame = ns["user_df"]
-
-    out_status = user_df["Transcript Status"].tolist()
-    completed = sum(1 for s in out_status if str(s).strip().lower() == "completed")
-    terminated_count = sum(1 for s in out_status if str(s).strip().lower() == "terminated")
-    not_found = sum(1 for s in out_status if s == NOT_FOUND_TEXT)
-    not_completed = len(out_status) - completed - terminated_count - not_found
-
-    metrics = {
-        "total": len(user_df),
-        "completed": completed,
-        "pending": not_completed + not_found,
-        "not_completed": not_completed,
-        "not_found": not_found,
-        "terminated": terminated_count,
-        "matched": len(out_status) - not_found,
-        "userbase_rows": len(user_df),
-    }
-    return user_df, metrics
-
-
-def calculate_phishing_normal(base_path, tool_path, assign_date: str = "") -> tuple[pd.DataFrame, dict]:
-    return _run_phishing_standalone_script(base_path, tool_path)
-
-
 def calculate_band4(base_path, tool_path, assign_date: str = "") -> tuple[pd.DataFrame, dict]:
-    return _run_phishing_standalone_script(base_path, tool_path)
+    # Band 4 (senior management) uses the identical standalone phishing logic.
+    return calculate_phishing_normal(base_path, tool_path, assign_date)
 
 
 def calculate_bsc(base_path, tool_path, assign_date: str = "") -> tuple[pd.DataFrame, dict]:
