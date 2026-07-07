@@ -2646,8 +2646,13 @@ async function calcSection(section) {
         state.band4Stats = trackResult.stats;
       }
       await yieldToMain();
-      switchToYearWithMostRows(section, trackResult);
-      renderYearTables(section, trackResult);
+      if (isCombinedAllYearsSection(section)) {
+        // Band4 + Phishing Normal show one combined table (all years) — no year sub-tabs.
+        renderEnrichedUserbaseTable(section, section + '-all', trackResult.statsRows, trackResult.headers);
+      } else {
+        switchToYearWithMostRows(section, trackResult);
+        renderYearTables(section, trackResult);
+      }
       updateUserbaseTrackingMetrics(section, trackResult.statsRows);
       appendDebugLog(section, 'Userbase rows (Total KPI): ' + trackResult.stats.total.toLocaleString() +
         ' | tool matched: ' + (trackResult.stats.matched || 0).toLocaleString());
@@ -3101,6 +3106,9 @@ function updateZoneStatus(section, rows) {
   const el = ensureZonePanel(section);
   if (!el) return;
   const panelYear = getZonePanelYearLabel(section);
+  // Band4 + Phishing Normal zone tiles span every year (like New Joiner uses its active year),
+  // so they match the single all-years file downloaded per zone.
+  const panelYearLabel = isCombinedAllYearsSection(section) ? 'all years' : panelYear;
 
   if (!rows || !rows.length) {
     el.style.display = 'none';
@@ -3115,10 +3123,10 @@ function updateZoneStatus(section, rows) {
     return;
   }
 
-  const yearRows = section === 'newJoiner' ? rows : filterRowsToCurrentYear(section, rows);
+  const yearRows = (section === 'newJoiner' || isCombinedAllYearsSection(section)) ? rows : filterRowsToCurrentYear(section, rows);
   if (!yearRows.length) {
-    el.innerHTML = '<div class="zone-status-title">Zone-wise completion (' + panelYear + ')</div>' +
-      '<div class="empty-state"><div class="empty-icon">📅</div><div class="empty-title">No users in ' + panelYear + '</div></div>';
+    el.innerHTML = '<div class="zone-status-title">Zone-wise completion (' + panelYearLabel + ')</div>' +
+      '<div class="empty-state"><div class="empty-icon">📅</div><div class="empty-title">No users in ' + panelYearLabel + '</div></div>';
     el.style.display = 'block';
     if (section === 'bsc') {
       const centerEl = document.getElementById('center-status-' + section);
@@ -3144,7 +3152,7 @@ function updateZoneStatus(section, rows) {
   const keys = sortZoneKeys(Object.keys(zones));
   const showUnmapped = isUserbaseEnrichedSection(section);
 
-  let html = '<div class="zone-status-title">Zone-wise completion (' + panelYear + ')</div><div class="zone-status-grid">';
+  let html = '<div class="zone-status-title">Zone-wise completion (' + panelYearLabel + ')</div><div class="zone-status-grid">';
   for (const z of keys) {
     const { total, completed, notCompleted, unmapped, terminated } = zones[z];
     const mappedTotal = total - unmapped - terminated;
@@ -3428,13 +3436,18 @@ function ensureExtraDownloadButtons() {
   }
 }
 
+/** Userbase-tracking sections rendered as one combined all-years view (no year tabs). */
+function isCombinedAllYearsSection(section) {
+  return section === 'band4' || section === 'phishingNormal';
+}
+
 function downloadZoneRows(section, zoneName, mode) {
   const cfg = SECTIONS[section];
-  // Band 4+ zone-tile download spans every training-date year (split into per-year sheets below);
-  // the zone tile itself stays on the current dashboard year, like the other sections.
-  const allRows = section === 'band4' ? getMetricRows(section) : getRowsForZonePanel(section);
+  // Band 4+ and Phishing Normal span every training-date year in one combined sheet;
+  // other sections stay on the current dashboard year.
+  const allRows = isCombinedAllYearsSection(section) ? getMetricRows(section) : getRowsForZonePanel(section);
   const year = getZonePanelYearLabel(section);
-  const yearLabel = section === 'band4' ? 'all years' : year;
+  const yearLabel = isCombinedAllYearsSection(section) ? 'all years' : year;
 
   if (!allRows.length) {
     toast('error', 'No data available — please calculate first');
@@ -3476,28 +3489,13 @@ function downloadZoneRows(section, zoneName, mode) {
       : mode === 'unmapped' ? '_Unmapped'
         : '_All';
 
-  let filename;
-  if (section === 'band4') {
-    // One worksheet per training-date year (2024/2025/2026); only years that actually have rows.
-    const byYear = {};
-    for (const r of rows) {
-      const yb = yearBucketFromStartDate(rowStartDateForSection(r, section));
-      (byYear[yb] || (byYear[yb] = [])).push(r);
-    }
-    for (const y of YEAR_TABS) {
-      const yrRows = byYear[y];
-      if (!yrRows || !yrRows.length) continue;
-      const wsY = XLSX.utils.json_to_sheet(yrRows, { header: headers });
-      styleSheet(wsY);
-      XLSX.utils.book_append_sheet(wb, wsY, sanitizeSheetName(y));
-    }
-    filename = cfg.outputFile.replace('.xlsx', '_' + safeZone + '_AllYears' + suffix + '.xlsx');
-  } else {
-    const ws = XLSX.utils.json_to_sheet(rows, { header: headers });
-    styleSheet(ws);
-    XLSX.utils.book_append_sheet(wb, ws, sanitizeSheetName(zoneName));
-    filename = cfg.outputFile.replace('.xlsx', '_' + safeZone + '_' + year + suffix + '.xlsx');
-  }
+  // Single combined sheet. Band4 + Phishing Normal `rows` already span all years
+  // (getMetricRows above); other sections use the current dashboard year.
+  const ws = XLSX.utils.json_to_sheet(rows, { header: headers });
+  styleSheet(ws);
+  XLSX.utils.book_append_sheet(wb, ws, sanitizeSheetName(zoneName));
+  const fileYearLabel = isCombinedAllYearsSection(section) ? 'AllYears' : year;
+  const filename = cfg.outputFile.replace('.xlsx', '_' + safeZone + '_' + fileYearLabel + suffix + '.xlsx');
   XLSX.writeFile(wb, filename);
   const label = mode === 'completed' ? 'completed'
     : mode === 'pending' ? 'open'
@@ -3784,6 +3782,9 @@ function clearSection(section) {
       if (t) t.innerHTML = '<div class="empty-state"><div class="empty-icon">📂</div><div class="empty-title">Upload files and calculate</div></div>';
     });
     document.getElementById('nj-tabs').style.display = 'none';
+  } else if (isCombinedAllYearsSection(section)) {
+    const t = document.getElementById('tbl-' + section + '-all');
+    if (t) t.innerHTML = '<div class="empty-state"><div class="empty-icon">📂</div><div class="empty-title">Upload files and calculate</div></div>';
   } else {
     ['2024','2025','2026'].forEach(y => {
       const t = document.getElementById('tbl-'+section+'-'+y);
