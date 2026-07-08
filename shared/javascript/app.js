@@ -513,10 +513,37 @@ function normalizeSlashDateYear(y) {
 }
 
 /**
+ * Detect whether a set of numeric slash/dash/dot dates are month-first (US
+ * mm/dd/yyyy, 'mdy') or day-first (dd/mm/yyyy, 'dmy'), using unambiguous
+ * evidence: a first part >12 proves day-first; a second part >12 proves
+ * month-first. Returns null when the column is ambiguous (all parts <=12) or
+ * self-contradictory, so the caller can fall back to its default.
+ */
+function detectSlashDateOrder(rawValues) {
+  let firstGt12 = false;
+  let secondGt12 = false;
+  for (const v of rawValues || []) {
+    if (typeof v !== 'string') continue;
+    const m = v.trim().match(/^(\d{1,2})[-/.](\d{1,2})[-/.]\d{2,4}$/);
+    if (!m) continue;
+    const a = parseInt(m[1], 10);
+    const b = parseInt(m[2], 10);
+    if (a > 12 && b <= 12) firstGt12 = true;
+    else if (b > 12 && a <= 12) secondGt12 = true;
+  }
+  if (secondGt12 && !firstGt12) return 'mdy';
+  if (firstGt12 && !secondGt12) return 'dmy';
+  return null;
+}
+
+/**
  * Parse LMS date cells (Training Start Date, Completed Date, Original Hire Date, etc.).
  * Handles Excel serials, plain years (2024–2026), dd/mm/yyyy, and ISO dates.
+ * `order` ('mdy' | 'dmy') disambiguates numeric slash dates; defaults to
+ * day-first when omitted. Tool exports are often US month-first, so callers
+ * pass the order detected from the column via detectSlashDateOrder().
  */
-function parseCalendarParts(v) {
+function parseCalendarParts(v, order) {
   if (v === null || v === undefined || v === '') return null;
 
   let day;
@@ -556,8 +583,16 @@ function parseCalendarParts(v) {
       // which flips day-first values into the wrong month (e.g. "08-05-2026" -> 5 Aug).
       const dmy = s.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})$/);
       if (dmy) {
-        day = parseInt(dmy[1], 10);
-        month = parseInt(dmy[2], 10);
+        const p1 = parseInt(dmy[1], 10);
+        const p2 = parseInt(dmy[2], 10);
+        // Month-first (US) when detected, otherwise day-first (default).
+        if (order === 'mdy') {
+          month = p1;
+          day = p2;
+        } else {
+          day = p1;
+          month = p2;
+        }
         year = normalizeSlashDateYear(parseInt(dmy[3], 10));
         if (year == null) return null;
       } else {
@@ -1769,9 +1804,9 @@ function normId(v) {
 /**
  * Format LMS date values to dd/mm/yyyy (Training Start Date, Completed Date, assignment date, etc.).
  */
-function fmtDate(v) {
+function fmtDate(v, order) {
   if (v === null || v === undefined || v === '') return '';
-  const parts = parseCalendarParts(v);
+  const parts = parseCalendarParts(v, order);
   if (parts) return formatCalendarPartsGb(parts);
   return String(v).trim();
 }
@@ -1782,48 +1817,20 @@ function calendarPartsToOrdinal(p) {
 }
 
 /**
- * True only for a numeric day-first slash/dash/dot date whose first two parts
- * are BOTH <=12 (e.g. "06/03/2026") — the only shape where day and month could
- * plausibly have been flipped. Year-first (yyyy-mm-dd), Dates and serials are
- * unambiguous and must never be swapped.
+ * Guarantee a completion date is never earlier than its start date. Both cells
+ * are parsed with the tool column's detected order, so an inverted result here
+ * means genuinely bad data (not a format flip) — drop it so an impossible
+ * "completed before started" order can never render.
  */
-function isDayMonthAmbiguousDate(raw) {
-  if (typeof raw !== 'string') return false;
-  const m = raw.trim().match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})$/);
-  if (!m) return false;
-  return parseInt(m[1], 10) <= 12 && parseInt(m[2], 10) <= 12;
-}
-
-/**
- * Guarantee a completion date is never earlier than its start date.
- * The start cell is authoritative (year-first yyyy-mm-dd). When a completion
- * parses to an earlier date, it almost always arrived in the wrong day/month
- * order (a mixed mm/dd US export) and got flipped earlier by the day-first
- * parser. Undo the flip when swapping day<->month lands on/after start.
- * If it is still impossible, return '' so an invalid order can never render.
- */
-function reconcileCompletionDate(startRaw, completedRaw) {
-  const completedParts = parseCalendarParts(completedRaw);
-  if (!completedParts) return fmtDate(completedRaw); // blank / unparseable -> leave as-is
-  const startParts = parseCalendarParts(startRaw);
+function reconcileCompletionDate(startRaw, completedRaw, order) {
+  const completedParts = parseCalendarParts(completedRaw, order);
+  if (!completedParts) return fmtDate(completedRaw, order); // blank / unparseable -> leave as-is
+  const startParts = parseCalendarParts(startRaw, order);
   if (!startParts) return formatCalendarPartsGb(completedParts); // no start to compare against
   if (calendarPartsToOrdinal(completedParts) >= calendarPartsToOrdinal(startParts)) {
-    return formatCalendarPartsGb(completedParts); // already valid
+    return formatCalendarPartsGb(completedParts); // valid: completion on/after start
   }
-  // Inverted. Only an ambiguous day-first slash date could have been flipped;
-  // undo the day<->month swap when that lands on/after start. Unambiguous
-  // year-first dates are trusted as-is and simply dropped when impossible.
-  if (isDayMonthAmbiguousDate(completedRaw) && completedParts.day <= 12) {
-    const swapped = {
-      day: completedParts.month,
-      month: completedParts.day,
-      year: completedParts.year,
-    };
-    if (calendarPartsToOrdinal(swapped) >= calendarPartsToOrdinal(startParts)) {
-      return formatCalendarPartsGb(swapped);
-    }
-  }
-  return ''; // genuinely impossible completion -> drop it
+  return ''; // impossible completion (before start) -> drop it
 }
 
 /**
@@ -2080,9 +2087,9 @@ function gatherToolRowsMulti(map, values) {
  * standalone TrainingPhisheduser_Automation: sort by Training Start Date
  * DESCENDING, then keep the FIRST row seen per key (= the latest transcript).
  */
-function buildStandaloneToolLookups(toolRows, cols) {
+function buildStandaloneToolLookups(toolRows, cols, order) {
   const dateVal = (row) => {
-    const d = new Date((fmtDate(cellVal(row, cols.start)) || '').split('/').reverse().join('-'));
+    const d = new Date((fmtDate(cellVal(row, cols.start), order) || '').split('/').reverse().join('-'));
     return isNaN(d) ? -Infinity : d.getTime();
   };
   const sorted = toolRows.slice().sort((a, b) => dateVal(b) - dateVal(a));
@@ -2105,12 +2112,23 @@ function processUserbaseTracking(baseData, toolData, assignDate, inScopeFn, cfg)
   // terminated rows (loadSheetData strips those into toolData.terminatedRows,
   // but the standalone reads them and uses Employee Status to mark Terminated).
   let toolCols = null;
+  let toolDateOrder = null;
   let emailLookup = new Map();
   let idLookup = new Map();
   if (toolData && toolData.rows) {
     toolCols = resolveToolColumns(toolData.headers);
     const allToolRows = toolData.rows.concat(toolData.terminatedRows || []);
-    ({ emailLookup, idLookup } = buildStandaloneToolLookups(allToolRows, toolCols));
+    // Tool exports are frequently US month-first (mm/dd/yyyy). Detect the order
+    // from the actual Start/Completed values so slash dates parse correctly —
+    // otherwise valid US dates fail to parse and the latest-row sort collapses,
+    // pairing a user with an unrelated row's completion date.
+    const dateSamples = [];
+    for (const r of allToolRows) {
+      dateSamples.push(cellVal(r, toolCols.start));
+      dateSamples.push(cellVal(r, toolCols.complete));
+    }
+    toolDateOrder = detectSlashDateOrder(dateSamples);
+    ({ emailLookup, idLookup } = buildStandaloneToolLookups(allToolRows, toolCols, toolDateOrder));
   }
 
   const enrichedHeaders = appendColumnsAfterBase(baseData.headers, TRACKING_USERBASE_APPEND_COLS);
@@ -2176,9 +2194,9 @@ function processUserbaseTracking(baseData, toolData, assignDate, inScopeFn, cfg)
       status = String(cellVal(rec, toolCols.status) || '').trim();
       const startRaw = cellVal(rec, toolCols.start);
       const completedRaw = cellVal(rec, toolCols.complete);
-      startDate = fmtDate(startRaw);
-      // Completion can never precede start: recover flipped dates, else drop.
-      completedDate = reconcileCompletionDate(startRaw, completedRaw);
+      startDate = fmtDate(startRaw, toolDateOrder);
+      // Completion can never precede start (both parsed with the tool's order).
+      completedDate = reconcileCompletionDate(startRaw, completedRaw, toolDateOrder);
       if (!zone) zone = cellVal(rec, toolCols.zone);
     }
 
