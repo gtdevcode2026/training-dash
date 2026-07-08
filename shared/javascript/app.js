@@ -2166,12 +2166,13 @@ function processUserbaseTracking(baseData, toolData, assignDate, inScopeFn, cfg)
   };
 }
 
-function processPhishingNormal(baseData, toolData, assignDate) {
-  return processUserbaseTracking(baseData, toolData, assignDate, rowInPhishingNormalScope);
-}
-
 function processBand4(baseData, toolData, assignDate) {
   return processUserbaseTracking(baseData, toolData, assignDate, rowInBand4Scope, SECTIONS.band4);
+}
+
+function processPhishingNormal(baseData, toolData, assignDate) {
+  // Phishing Normal runs the exact same script as Band 4+ — one shared implementation.
+  return processBand4(baseData, toolData, assignDate);
 }
 
 function processSection(section, baseData, toolData, assignDate, filterFn) {
