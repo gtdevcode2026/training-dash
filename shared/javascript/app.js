@@ -1776,6 +1776,56 @@ function fmtDate(v) {
   return String(v).trim();
 }
 
+/** Comparable YYYYMMDD ordinal for two calendar-part objects. */
+function calendarPartsToOrdinal(p) {
+  return p.year * 10000 + p.month * 100 + p.day;
+}
+
+/**
+ * True only for a numeric day-first slash/dash/dot date whose first two parts
+ * are BOTH <=12 (e.g. "06/03/2026") — the only shape where day and month could
+ * plausibly have been flipped. Year-first (yyyy-mm-dd), Dates and serials are
+ * unambiguous and must never be swapped.
+ */
+function isDayMonthAmbiguousDate(raw) {
+  if (typeof raw !== 'string') return false;
+  const m = raw.trim().match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})$/);
+  if (!m) return false;
+  return parseInt(m[1], 10) <= 12 && parseInt(m[2], 10) <= 12;
+}
+
+/**
+ * Guarantee a completion date is never earlier than its start date.
+ * The start cell is authoritative (year-first yyyy-mm-dd). When a completion
+ * parses to an earlier date, it almost always arrived in the wrong day/month
+ * order (a mixed mm/dd US export) and got flipped earlier by the day-first
+ * parser. Undo the flip when swapping day<->month lands on/after start.
+ * If it is still impossible, return '' so an invalid order can never render.
+ */
+function reconcileCompletionDate(startRaw, completedRaw) {
+  const completedParts = parseCalendarParts(completedRaw);
+  if (!completedParts) return fmtDate(completedRaw); // blank / unparseable -> leave as-is
+  const startParts = parseCalendarParts(startRaw);
+  if (!startParts) return formatCalendarPartsGb(completedParts); // no start to compare against
+  if (calendarPartsToOrdinal(completedParts) >= calendarPartsToOrdinal(startParts)) {
+    return formatCalendarPartsGb(completedParts); // already valid
+  }
+  // Inverted. Only an ambiguous day-first slash date could have been flipped;
+  // undo the day<->month swap when that lands on/after start. Unambiguous
+  // year-first dates are trusted as-is and simply dropped when impossible.
+  if (isDayMonthAmbiguousDate(completedRaw) && completedParts.day <= 12) {
+    const swapped = {
+      day: completedParts.month,
+      month: completedParts.day,
+      year: completedParts.year,
+    };
+    if (calendarPartsToOrdinal(swapped) >= calendarPartsToOrdinal(startParts)) {
+      return formatCalendarPartsGb(swapped);
+    }
+  }
+  return ''; // genuinely impossible completion -> drop it
+}
+
 /**
  * Build a lookup map from an array of rows
  * Keys: email (lower) and empId
@@ -2124,8 +2174,11 @@ function processUserbaseTracking(baseData, toolData, assignDate, inScopeFn, cfg)
     } else {
       // Standalone keeps the RAW Transcript Status verbatim (no derivation).
       status = String(cellVal(rec, toolCols.status) || '').trim();
-      startDate = fmtDate(cellVal(rec, toolCols.start));
-      completedDate = fmtDate(cellVal(rec, toolCols.complete));
+      const startRaw = cellVal(rec, toolCols.start);
+      const completedRaw = cellVal(rec, toolCols.complete);
+      startDate = fmtDate(startRaw);
+      // Completion can never precede start: recover flipped dates, else drop.
+      completedDate = reconcileCompletionDate(startRaw, completedRaw);
       if (!zone) zone = cellVal(rec, toolCols.zone);
     }
 
