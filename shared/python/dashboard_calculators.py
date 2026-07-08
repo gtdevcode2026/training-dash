@@ -1026,6 +1026,77 @@ def calculate_bsc(base_path, tool_path, assign_date: str = "") -> tuple[pd.DataF
     return out, metrics
 
 
+def _resolve_bsc_training_legacy(tool_rows: list[dict], cols: dict, assign_date: str) -> dict[str, str]:
+    """Older-version (18) BSC resolver: start date = assignment date, latest tool row
+    wins, no tool-driven Terminated override (mirrors the (18) behavior exactly)."""
+    start_extracted = _fmt_date(assign_date) or assign_date or ""
+    if not tool_rows:
+        return {"status": "Not Found", "start_date_extracted": start_extracted, "completed_date": ""}
+    row = max(
+        tool_rows,
+        key=lambda r: _parse_date_for_compare(_fmt_date(r.get(cols["start"]))) or datetime.min,
+    )
+    raw_status = str(row.get(cols["status"]) or "").strip()
+    completed = _fmt_date(row.get(cols["complete"]))
+    return {
+        "status": _derive_status(raw_status, completed),
+        "start_date_extracted": start_extracted,
+        "completed_date": completed,
+    }
+
+
+def calculate_bsc_legacy(base_path, tool_path, assign_date: str = "") -> tuple[pd.DataFrame, dict]:
+    """Older-version (18) BSC method, integrated additively.
+
+    Filters terminated users out of the userbase up front, uses the assignment date
+    as the start date, and appends the (18) columns:
+    start date_extracted / Training completion date / training completion status.
+    The current calculate_bsc (phishing-style) is left completely unchanged.
+    """
+    base_df = load_userbase_excel(base_path)
+    tool_df = load_tool_excel(tool_path)
+    id_col, email_col = _resolve_base_id_email(base_df)
+    cols = _tool_cols(tool_df)
+
+    headers = _append_columns(list(base_df.columns.astype(str)), BSC_APPEND)
+    enriched_rows: list[dict] = []
+    matched = 0
+
+    for _, base_row in base_df.iterrows():
+        row_dict = {str(k): base_row[k] for k in base_df.columns}
+        base_email = str(row_dict.get(email_col) or "").strip() if email_col else ""
+        base_id = str(row_dict.get(id_col) or "").strip() if id_col else ""
+        match_key = _norm(base_email) or _norm_id(base_id)
+
+        enriched = {h: "" for h in headers}
+        enriched.update(row_dict)
+
+        if match_key:
+            tool_rows = _tool_rows_for_user(tool_df, cols, base_email, base_id)
+            training = _resolve_bsc_training_legacy(tool_rows, cols, assign_date)
+            enriched["start date_extracted"] = training["start_date_extracted"]
+            enriched["Training completion date"] = training["completed_date"]
+            enriched["training completion status"] = training["status"]
+
+        enriched_rows.append(enriched)
+        if _norm(str(enriched.get("training completion status") or "")) != "not found":
+            matched += 1
+
+    out = pd.DataFrame(enriched_rows, columns=headers)
+    status_col = "training completion status"
+    completed = sum(1 for r in enriched_rows if _norm(r.get(status_col)) == "completed")
+    not_found = sum(1 for r in enriched_rows if _norm(r.get(status_col)) == "not found")
+    metrics = {
+        "total": len(enriched_rows),
+        "completed": completed,
+        "pending": len(enriched_rows) - completed,
+        "not_found": not_found,
+        "matched": matched,
+        "userbase_rows": len(base_df),
+    }
+    return out, metrics
+
+
 TRAINING_CALCULATORS = {
     "app_sec": ("application_security", calculate_app_sec, False),
     "application_security": ("application_security", calculate_app_sec, False),
@@ -1034,6 +1105,7 @@ TRAINING_CALCULATORS = {
     "growth_group": ("growth_group", calculate_growth, False),
     "new_joiner": ("new_joiner", calculate_new_joiner, False),
     "bsc": ("bsc", calculate_bsc, True),
+    "bsc_legacy": ("bsc_legacy", calculate_bsc_legacy, True),
     "phishing_normal": ("phishing_normal", calculate_phishing_normal, True),
     "phishingNormal": ("phishing_normal", calculate_phishing_normal, True),
     "band4": ("band4_senior_management", calculate_band4, True),
