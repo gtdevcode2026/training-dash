@@ -544,28 +544,22 @@ function parseCalendarParts(v) {
       return { day: 1, month: 1, year };
     }
 
-    const slash = s.split('/');
-    if (slash.length === 3 && slash[2]) {
-      const a = parseInt(slash[0], 10);
-      const b = parseInt(slash[1], 10);
-      year = normalizeSlashDateYear(parseInt(slash[2], 10));
-      if (isNaN(a) || isNaN(b) || year == null) return null;
-      if (b > 12 && a <= 12) {
-        month = a;
-        day = b;
-      } else if (a > 12 && b <= 12) {
-        day = a;
-        month = b;
-      } else {
-        day = a;
-        month = b;
-      }
+    // ISO / year-first (YYYY-MM-DD, any separator) — unambiguous, keep as-is.
+    const iso = s.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/);
+    if (iso) {
+      year = parseInt(iso[1], 10);
+      month = parseInt(iso[2], 10);
+      day = parseInt(iso[3], 10);
     } else {
-      const iso = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
-      if (iso) {
-        year = parseInt(iso[1], 10);
-        month = parseInt(iso[2], 10);
-        day = parseInt(iso[3], 10);
+      // DATE-FIRST ONLY: numeric d/m/y with any separator (/ - .) is always DD/MM/YYYY.
+      // Do NOT fall back to new Date() for these — JS parses them month-first (US),
+      // which flips day-first values into the wrong month (e.g. "08-05-2026" -> 5 Aug).
+      const dmy = s.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})$/);
+      if (dmy) {
+        day = parseInt(dmy[1], 10);
+        month = parseInt(dmy[2], 10);
+        year = normalizeSlashDateYear(parseInt(dmy[3], 10));
+        if (year == null) return null;
       } else {
         const n = parseFloat(s);
         if (!isNaN(n)) {
@@ -574,6 +568,7 @@ function parseCalendarParts(v) {
           const serial = parseExcelSerialToCalendarParts(n);
           if (serial) return serial;
         }
+        // Month-name formats only (e.g. "5 Aug 2026") — numeric dates handled above.
         const d = new Date(s);
         if (!isNaN(d.getTime()) && d.getFullYear() > 1900) {
           day = d.getDate();
