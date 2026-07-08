@@ -544,8 +544,8 @@ function parseCalendarParts(v) {
       return { day: 1, month: 1, year };
     }
 
-    // ISO / year-first (YYYY-MM-DD, any separator) — unambiguous, keep as-is.
-    const iso = s.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/);
+    // ISO / year-first (YYYY-MM-DD, separator - / . or space) — unambiguous, keep as-is.
+    const iso = s.match(/^(\d{4})[-/.\s](\d{1,2})[-/.\s](\d{1,2})/);
     if (iso) {
       year = parseInt(iso[1], 10);
       month = parseInt(iso[2], 10);
